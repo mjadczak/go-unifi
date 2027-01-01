@@ -70,6 +70,13 @@ type Config struct {
 	Logger         any
 	TimeoutSeconds *int
 	RetryMax       *int
+
+	// CertificateSHA256 pins the controller's TLS certificate: the connection is
+	// accepted only when the SHA-256 of the presented leaf certificate (DER)
+	// matches this hex string, with or without colons. The pin replaces chain and
+	// host name verification, so it suits the self-signed certificate UniFi OS
+	// ships with. It cannot be combined with AllowInsecure or CloudConnector.
+	CertificateSHA256 string
 }
 
 // New creates a fully initialized ApiClient from the provided configuration.
@@ -110,6 +117,10 @@ func New(ctx context.Context, cfg *Config) (*ApiClient, error) {
 			}
 			return true, nil
 		}
+		var mismatch *CertificateMismatchError
+		if errors.As(err, &mismatch) {
+			return false, err
+		}
 		// Replaying a write the controller may already have acted on can create
 		// the same object twice.
 		if w := writeFromContext(ctx); w != nil && w.sent.Load() {
@@ -146,6 +157,37 @@ func New(ctx context.Context, cfg *Config) (*ApiClient, error) {
 		c.HTTPClient.Transport = transport
 	}
 
+	if cfg.CertificateSHA256 != "" {
+		if cfg.AllowInsecure || cfg.CloudConnector {
+			return nil, errors.New("a pinned certificate cannot be combined with AllowInsecure or CloudConnector")
+		}
+		if u, err := url.Parse(cfg.BaseURL); err != nil || u.Scheme != "https" {
+			return nil, errors.New("a pinned certificate requires an https base URL")
+		}
+		tlsConfig, err := pinnedTLSConfig(cfg.CertificateSHA256)
+		if err != nil {
+			return nil, err
+		}
+		c.HTTPClient.Transport = &http.Transport{
+			Proxy:           http.ProxyFromEnvironment,
+			TLSClientConfig: tlsConfig,
+			DialContext: (&net.Dialer{
+				Timeout:   10 * time.Second,
+				KeepAlive: time.Duration(timeoutSeconds) * time.Second,
+			}).DialContext,
+		}
+		// A redirect to plain http would leave the pin behind.
+		c.HTTPClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != "https" {
+				return errors.New("refusing a redirect away from https while the certificate is pinned")
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		}
+	}
+
 	jar, _ := cookiejar.New(nil)
 	c.HTTPClient.Jar = jar
 
@@ -173,7 +215,11 @@ func New(ctx context.Context, cfg *Config) (*ApiClient, error) {
 	}
 
 	// setAPIUrlStyle is best-effort; API key connections pre-configure the path.
-	_ = client.setAPIUrlStyle(ctx)
+	// A certificate mismatch is not: nothing else may be sent to that host.
+	var mismatch *CertificateMismatchError
+	if err := client.setAPIUrlStyle(ctx); errors.As(err, &mismatch) {
+		return nil, err
+	}
 
 	if cfg.Username != "" && cfg.Password != "" && client.apiKey == "" {
 		if err := client.loginWithRetry(ctx); err != nil {
@@ -449,6 +495,7 @@ func (c *ApiClient) setAPIUrlStyle(ctx context.Context) error {
 	// Checking the return code on the first request so don't follow a redirect.
 	client := retryablehttp.NewClient()
 
+	client.CheckRetry = c.c.CheckRetry
 	client.HTTPClient.Timeout = c.c.HTTPClient.Timeout
 	client.HTTPClient.Transport = c.c.HTTPClient.Transport
 	client.HTTPClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
