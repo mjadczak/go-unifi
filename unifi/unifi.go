@@ -100,12 +100,20 @@ func New(ctx context.Context, cfg *Config) (*ApiClient, error) {
 	// single controller rate-limit hit would otherwise fail the whole run.
 	c.CheckRetry = func(ctx context.Context, resp *http.Response, err error) (bool, error) {
 		if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+			if w := writeFromContext(ctx); w != nil {
+				w.sent.Store(false) // refused, so safe to send again
+			}
 			if resp.Request != nil &&
 				(strings.HasSuffix(resp.Request.URL.Path, loginPath) ||
 					strings.HasSuffix(resp.Request.URL.Path, loginPathNew)) {
 				return false, nil
 			}
 			return true, nil
+		}
+		// Replaying a write the controller may already have acted on can create
+		// the same object twice.
+		if w := writeFromContext(ctx); w != nil && w.sent.Load() {
+			return false, err
 		}
 		return retryablehttp.DefaultRetryPolicy(ctx, resp, err)
 	}
@@ -697,6 +705,12 @@ func (c *ApiClient) doRequest(
 		reqURL.Path = path.Join(c.apiPath, reqURL.Path)
 	}
 
+	// Logging in twice is harmless, so login keeps the normal retry policy.
+	var write *pendingWrite
+	if method != http.MethodGet && relativeURL != c.loginPath {
+		ctx, write = withPendingWrite(ctx)
+	}
+
 	url := c.baseURL.ResolveReference(reqURL)
 	req, err := retryablehttp.NewRequestWithContext(ctx, method, url.String(), reqReader)
 	if err != nil {
@@ -719,7 +733,11 @@ func (c *ApiClient) doRequest(
 
 	resp, err := c.c.Do(req)
 	if err != nil {
-		return fmt.Errorf("unable to perform request: %s %s %w", method, relativeURL, err)
+		err = fmt.Errorf("unable to perform request: %s %s %w", method, relativeURL, err)
+		if write != nil && write.sent.Load() {
+			return &UnknownOutcomeError{Err: err}
+		}
+		return err
 	}
 	defer resp.Body.Close()
 
@@ -808,7 +826,7 @@ func (c *ApiClient) doRequest(
 				apiErr = &APIError{RC: v2.Code, Message: msg}
 			}
 		}
-		return fmt.Errorf(
+		err = fmt.Errorf(
 			"%w (%s) for %s %s\npayload: %s",
 			apiErr,
 			strings.TrimSpace(resp.Status),
@@ -816,6 +834,10 @@ func (c *ApiClient) doRequest(
 			url.String(),
 			redactSensitivePayload(reqBytes),
 		)
+		if write != nil && resp.StatusCode >= http.StatusInternalServerError {
+			return &UnknownOutcomeError{Err: err}
+		}
+		return err
 	}
 
 	if respBody == nil || resp.ContentLength == 0 {
@@ -826,7 +848,11 @@ func (c *ApiClient) doRequest(
 
 	err = json.NewDecoder(resp.Body).Decode(respBody)
 	if err != nil {
-		return fmt.Errorf("unable to decode body: %s %s %w", method, relativeURL, err)
+		err = fmt.Errorf("unable to decode body: %s %s %w", method, relativeURL, err)
+		if write != nil {
+			return &UnknownOutcomeError{Err: err}
+		}
+		return err
 	}
 
 	return nil
